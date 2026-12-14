@@ -180,6 +180,34 @@ final class MonitorTests: XCTestCase {
         directoryEvents.watch([])
     }
 
+    func testLiveWriteBurstDeliversCompleteLinesAcrossSessions() throws {
+        let first = try XCTUnwrap(file)
+        let second = root.appendingPathComponent("rollout-other.jsonl")
+        try Data().write(to: second)
+        let a = DispatchSemaphore(value: 0)
+        let b = DispatchSemaphore(value: 0)
+        let events = SourceEvents { paths in
+            if paths.contains(first) { a.signal() }
+            if paths.contains(second) { b.signal() }
+        }
+        events.watch([first, second])
+        defer { events.watch([]) }
+        XCTAssertEqual(monitor.poll().sessions.first?.phase, .thinking)
+        let call = Data(#"{"type":"response_item","timestamp":"2026-12-11T11:00:01Z","payload":{"type":"custom_tool_call","name":"exec","call_id":"burst"}}"#.utf8)
+        try write(call)
+        XCTAssertEqual(a.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(monitor.poll(written: [first]).sessions.first?.phase, .thinking)
+        try write(Data([10]))
+        try Data([10]).write(to: second)
+        XCTAssertEqual(b.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(a.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(monitor.poll(written: [first]).sessions.first?.phase, .working)
+        stamp = "2026-12-11T11:00:02Z"
+        try append("response_item", ["type":"custom_tool_call_output", "call_id":"burst"])
+        XCTAssertEqual(a.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(monitor.poll(written: [first]).sessions.first?.phase, .thinking)
+    }
+
     func testCommandTakesPriorityOverExistingSummaryAndClearsOnReturn() throws {
         try event("agent_message", ["message":"正在核对进度"])
         try append("response_item", ["type":"function_call","name":"js","call_id":"a"])
@@ -197,6 +225,76 @@ final class MonitorTests: XCTestCase {
         try append("response_item", ["type":"reasoning"])
         let output = try XCTUnwrap(monitor.poll(written:[file]).sessions.first)
         XCTAssertEqual(output.stage(output.updated.addingTimeInterval(0.15)), .thinking)
+    }
+
+    func testConfirmedCommandExitSkipsGraceButDetachedCallKeepsIt() throws {
+        var feedback = ExecutionFeedback()
+        var board = SessionBoard()
+        func display(_ time: Double) throws -> Stage {
+            let s = try XCTUnwrap(monitor.poll(written: [file]).sessions.first)
+            board.refresh([s], now: s.updated, indexing: false)
+            let current = try XCTUnwrap(board.focused)
+            let stage = current.stage(s.updated)
+            feedback.update(current, stage: stage, at: time)
+            return feedback.display(stage)
+        }
+        try event("agent_message", ["message":"进度保持滚动"])
+        XCTAssertEqual(try display(0), .thinking)
+        try append("response_item", ["type":"custom_tool_call", "name":"exec", "call_id":"first"])
+        XCTAssertEqual(try display(1), .working)
+        try event("item_completed", ["item":["type":"CommandExecution", "process_id":"133", "exit_code":0]])
+        XCTAssertEqual(try display(1.03), .working)
+        try append("response_item", ["type":"custom_tool_call_output", "call_id":"first"])
+        XCTAssertEqual(try display(1.04), .thinking)
+        try append("response_item", ["type":"custom_tool_call", "name":"exec", "call_id":"second"])
+        XCTAssertEqual(try display(1.07), .working)
+        try append("response_item", ["type":"custom_tool_call_output", "call_id":"second"])
+        XCTAssertEqual(try display(1.17), .working)
+        try append("response_item", ["type":"message","role":"developer",
+            "content":[["type":"input_text","text":"<command_sessions>running 456</command_sessions>"]]])
+        XCTAssertEqual(try display(1.19), .working)
+        try event("item_completed", ["item":["type":"CommandExecution","process_id":"456","exit_code":0]])
+        XCTAssertEqual(try display(1.55), .thinking)
+        try append("response_item", ["type":"custom_tool_call", "name":"exec", "call_id":"poll"])
+        XCTAssertEqual(try display(2), .working)
+        try append("response_item", ["type":"custom_tool_call_output", "call_id":"poll"])
+        XCTAssertEqual(try display(2.02), .working)
+        try append("response_item", ["type":"message","role":"developer",
+            "content":[["type":"input_text","text":"<command_sessions>none</command_sessions>"]]])
+        XCTAssertEqual(try display(2.03), .thinking)
+        XCTAssertEqual(board.focused?.summary, "进度保持滚动")
+    }
+
+    func testOversizedResultRequiresNewlineAndOnlyFinishesItsOwnCall() throws {
+        try event("agent_message", ["message":"进度保持滚动"])
+        for id in ["one","two"] {
+            try append("response_item", ["type":"custom_tool_call", "name":"exec", "call_id":id])
+        }
+        func stage() throws -> Stage {
+            try XCTUnwrap(monitor.poll(written: [file]).sessions.first).phase
+        }
+        func writeResult(_ id: String) throws {
+            let header = #"{"timestamp":"2026-12-11T11:00:00.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"\#(id)","output":[{"type":"text","text":""#
+            try write(Data(header.utf8))
+            try write(Data(repeating: 65, count: 2_100_000))
+            try write(Data(#""}]}}"#.utf8))
+        }
+        XCTAssertEqual(try stage(), .working)
+        try writeResult("one")
+        try write(Data([10]))
+        XCTAssertEqual(try stage(), .working)
+        try writeResult("other")
+        try write(Data([10]))
+        XCTAssertEqual(try stage(), .working)
+        try writeResult("two")
+        XCTAssertEqual(try stage(), .working)
+        try write(Data([10]))
+        XCTAssertEqual(try stage(), .thinking)
+        let session = try XCTUnwrap(monitor.poll(force:true).sessions.first)
+        XCTAssertEqual(session.summary, "进度保持滚动")
+        XCTAssertNil(session.executionTitle)
+        XCTAssertFalse(session.steps.contains { $0.output != nil })
+        XCTAssertEqual(try XCTUnwrap(Monitor(root:root).poll().sessions.first).phase, .thinking)
     }
 
     func testLiveBoardDoesNotPulseOnCompletedReasoningOrProgress() throws {

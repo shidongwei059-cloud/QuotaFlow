@@ -56,6 +56,7 @@ final class Rollout {
     private var executing: Bool { hasBackgroundCommand || foregroundBusy }
 
     private func resetExecution() {
+        session.confirmedReturn = false
         runningTools.removeAll()
         startedItems.removeAll()
         backgroundCommands.removeAll()
@@ -91,6 +92,18 @@ final class Rollout {
     init(calendar: Calendar = .current, showOutput: Bool = false) {
         self.calendar = calendar
         self.showOutput = showOutput
+    }
+
+    // Codex writes the call ID before the (sometimes multi-megabyte) output.
+    // Only accept a complete result header, after LineReader has seen its newline.
+    func acceptResultHeader(_ prefix: Data) {
+        guard let key = prefix.range(of: Data(#""output""#.utf8)) else { return }
+        var header = Data(prefix[..<key.upperBound])
+        header.append(contentsOf: ":null}}".utf8)
+        guard let row = try? decoder.decode(Activity.self, from: header),
+              row.type == "response_item", row.payload.call_id != nil,
+              ["custom_tool_call_output", "function_call_output"].contains(row.payload.type) else { return }
+        _ = activity(row)
     }
 
     func accept(_ bytes: UnsafeRawBufferPointer) {
@@ -143,7 +156,8 @@ final class Rollout {
                     resumeAfterOutput(date)
                     return true
                 }
-                guard runningTools.removeValue(forKey: id) != nil else { return true }
+                guard let finished = runningTools.removeValue(forKey: id) else { return true }
+                if runningTools.isEmpty && finished != .command { session.confirmedReturn = true }
             }
             if runningTools.isEmpty {
                 parallelCalls = false
@@ -153,6 +167,7 @@ final class Rollout {
         }
         guard session.phase != .waiting else { return true }
         if thinking {
+            if !foregroundBusy { session.confirmedReturn = true }
             if p.type == "item_completed" && p.completed_at_ms != nil || p.status == "completed" {
                 // A completed reasoning item means the model has moved on to generating output.
                 reasoningFinished = true
@@ -277,6 +292,7 @@ final class Rollout {
                       let kind = item["type"] as? String else { return }
                 if ["CommandExecution","McpToolCall","FileChange","Extension","ImageView","AgentMessage"].contains(kind) {
                     if kind != "AgentMessage", let id = item["id"] as? String {
+                        session.confirmedReturn = false
                         startedItems[id] = kind == "CommandExecution" ? .command : (kind == "FileChange" ? .edit : .tool)
                     }
                     if session.phase != .waiting { session.phase = .working }
@@ -292,10 +308,15 @@ final class Rollout {
                     var backgroundEnded = false
                     if item["type"] as? String == "CommandExecution", let id = item["process_id"] as? String {
                         backgroundEnded = backgroundCommands.remove(id) != nil
+                        // An exit of an unrelated background job cannot confirm a foreground return.
+                        if !backgroundEnded && !parallelCalls && item["exit_code"] is Int {
+                            session.confirmedReturn = true
+                        }
                     }
                     completed(item, date)
                     if !foregroundBusy && session.phase == .working {
                         if foregroundEnded || (backgroundEnded && (wasThinking || !hasBackgroundCommand)) {
+                            session.confirmedReturn = true
                             session.resumeThinkingAt = .distantPast
                         } else if !hasBackgroundCommand {
                             resumeAfterOutput(date)
@@ -330,6 +351,7 @@ final class Rollout {
                     step("等待你的回复", date, .waiting)
                 } else {
                     reasoningFinished = false
+                    session.confirmedReturn = false
                     session.turn.startTool(at: date)
                     if let id = p["call_id"] as? String {
                         runningTools[id] = switch name {
@@ -374,9 +396,15 @@ final class Rollout {
         }
         guard session.phase != .waiting else { return }
         if active {
-            if !previouslyActive { step("后台命令运行中", date) }
-        } else if previouslyActive && !executing {
-            step("后台命令已结束", date, .thinking)
+            if !previouslyActive {
+                session.confirmedReturn = false
+                step("后台命令运行中", date)
+            }
+        } else if !executing {
+            // A poll can return after the process has already reported its exit.
+            // An explicit empty list also resolves an outstanding handoff in that case.
+            session.confirmedReturn = true
+            if previouslyActive { step("后台命令已结束", date, .thinking) }
         }
         if active || previouslyActive { session.updated = date }
     }

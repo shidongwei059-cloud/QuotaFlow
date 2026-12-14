@@ -6,13 +6,15 @@ struct StatusOrb: View {
     let stage: Stage
     let diameter: CGFloat
     var visible = true
+    var selected = true
     @State private var pulse: Date?
 
     var body: some View {
         let motion = flow.motion && visible
         let moving = motion && (stage == .working || stage == .thinking || pulse != nil)
         let speed = flow.prefs.speed
-        let interval: Double = diameter > 40 ? 1.0 / 30 : 1.0 / 24
+        let blending = selected && flow.feedback.blend.end != nil
+        let interval: Double = blending ? 1.0 / 60 : (diameter > 40 ? 1.0 / 30 : 1.0 / 24)
         TimelineView(.animation(minimumInterval: interval, paused: !moving)) { frame in
             canvas(date: frame.date, moving: moving, speed: speed)
         }
@@ -32,7 +34,9 @@ struct StatusOrb: View {
     private func canvas(date: Date, moving: Bool, speed: Double) -> some View {
         let time: Double = moving ? date.timeIntervalSinceReferenceDate * speed : 0
         let age: Double = pulse.map { max(0.0, date.timeIntervalSince($0)) * speed } ?? 2.0
-        let painter = OrbPainter(stage: stage, effect: flow.prefs.effect, time: time,
+        let weight = selected && moving ? flow.feedback.blend.value(at: CACurrentMediaTime())
+                                       : (stage == .working ? 1.0 : 0.0)
+        let painter = OrbPainter(stage: stage, weight: weight, effect: flow.prefs.effect, time: time,
                                  age: moving ? age : 2.0, small: diameter < 42)
         return Canvas { context, size in
             context.translateBy(x: size.width / 2, y: size.height / 2)
@@ -45,18 +49,20 @@ struct StatusOrb: View {
 /// All paths use the same 72-point sphere, with room for light beyond the rim.
 private struct OrbPainter {
     let stage: Stage
+    let weight: Double
     let effect: Effect
     let time: Double
     let age: Double
     let small: Bool
-    var tint: Color { stage.color }
+    var tint: Color {
+        stage == .thinking || stage == .working ? Color.lavender.mix(with: .sea, by: weight) : stage.color
+    }
     var companion: Color {
         switch stage {
-        case .thinking: Color(red: 0.48, green: 0.29, blue: 1)
+        case .thinking, .working: Color(red: 0.48 - 0.44 * weight, green: 0.29 + 0.26 * weight, blue: 1)
         case .waiting, .failed: .red
         case .done: .green
         case .idle, .quiet, .stopped: .gray
-        case .working: Color(red: 0.04, green: 0.55, blue: 1)
         }
     }
 
@@ -83,8 +89,19 @@ private struct OrbPainter {
         glow(&c, tint, -15 + 6*cos(time), -13 + 7*sin(time), 36, 0.46)
         glow(&c, companion, 18*cos(time), 14, 30, 0.59)
         switch stage {
-        case .working: ribbons(&c)
-        case .thinking: orbits(&c)
+        case .thinking, .working:
+            if weight < 1 {
+                var orbit = c
+                orbit.opacity *= 1 - weight
+                orbit.scaleBy(x: 1 + 0.21 * weight, y: 1 - 0.56 * weight)
+                orbits(&orbit)
+            }
+            if weight > 0 {
+                var wave = c
+                wave.opacity *= weight
+                wave.scaleBy(x: 0.72 + 0.28 * weight, y: 0.42 + 0.58 * weight)
+                ribbons(&wave)
+            }
         case .waiting, .done: symbol(&c)
         default:
             let image = c.resolve(Image(systemName: stage.symbol))

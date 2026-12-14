@@ -142,6 +142,8 @@ package struct Session: Equatable, Identifiable {
     }
     package internal(set) var backgroundCount = 0
     package internal(set) var executionTitle: String?
+    // An observed exit or model event does not need the desktop command handoff grace period.
+    internal var confirmedReturn = false
     package var action: String { steps.last?.title ?? phase.rawValue }
     package var commands: [Step] { steps.filter { $0.output != nil } }
     package func stage(_ now: Date) -> Stage {

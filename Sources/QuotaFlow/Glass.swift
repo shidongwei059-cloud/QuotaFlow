@@ -40,16 +40,16 @@ struct Surface: View {
             }
             .overlay {
                 if !badge && (stage.live || stage == .failed || stage == .done) {
-                    let tint = stage.color
-                    let strength = 1 - 0.68 * progress
-                    ZStack {
-                        shape.fill(LinearGradient(
-                            colors: [tint.opacity(0.27), tint.opacity(0.08), tint.opacity(0.24)],
-                            startPoint: .leading, endPoint: .trailing))
-                        shape.stroke(tint.opacity(0.85), lineWidth: 2)
-                        ExecutionPulse(shape: shape)
+                    ActivityTint(stage: stage) { tint in
+                        ZStack {
+                            shape.fill(LinearGradient(
+                                colors: [tint.opacity(0.27), tint.opacity(0.08), tint.opacity(0.24)],
+                                startPoint: .leading, endPoint: .trailing))
+                            shape.stroke(tint.opacity(0.85), lineWidth: 2)
+                        }
                     }
-                    .opacity(strength)
+                    .overlay { if progress < 1 { ExecutionPulse(shape: shape) } }
+                    .opacity(1 - 0.68 * progress)
                     .allowsHitTesting(false)
                 }
             }
@@ -93,19 +93,47 @@ struct ProgressRing: View {
     }
 }
 
+extension ActivityBlend {
+    func tint(at time: TimeInterval) -> Color {
+        Color.lavender.mix(with: .sea, by: value(at: time))
+    }
+}
+
+/// Only the tinted layers redraw during a transition, never the whole dashboard.
+struct ActivityTint<Content: View>: View {
+    @EnvironmentObject private var flow: Flow
+    let stage: Stage
+    @ViewBuilder let content: (Color) -> Content
+
+    var body: some View {
+        let blend = flow.feedback.blend
+        let animate = flow.motion && blend.end != nil && (stage == .working || stage == .thinking)
+        TimelineView(.animation(paused: !animate)) { _ in
+            content(animate ? blend.tint(at: CACurrentMediaTime()) : stage.color)
+        }
+    }
+}
+
 struct Signal: View {
+    @EnvironmentObject private var flow: Flow
     let stage: Stage
     let motion: Bool
     var body: some View {
         if stage.live && stage != .waiting {
-            TimelineView(.animation(minimumInterval: 1 / 16.0, paused: !motion)) { line in
+            let blend = flow.feedback.blend
+            let interval = blend.end == nil ? 1 / 24.0 : 1 / 60.0
+            TimelineView(.animation(minimumInterval: interval, paused: !motion)) { line in
                 let t = motion ? line.date.timeIntervalSinceReferenceDate : 0
+                let now = CACurrentMediaTime()
+                let weight = motion ? blend.value(at: now) : (stage == .working ? 1.0 : 0.0)
+                let color = motion ? blend.tint(at: now) : stage.color
                 HStack(spacing: 1.6) {
                     ForEach(0..<7, id: \.self) { i in
-                        let amp = stage == .thinking
-                            ? 0.45 + 0.35 * sin(t * 2.6 + abs(3 - Double(i)) * 0.65)
-                            : 0.55 + 0.45 * sin(t * 8 - Double(i) * 1.3)
-                        Capsule().fill(stage.color).frame(width: 1.65, height: 3 + (11 - abs(3 - Double(i)) * 2) * amp)
+                        let x = Double(i)
+                        let quiet = 0.45 + 0.35 * sin(t * 2.6 + abs(3 - x) * 0.65)
+                        let active = 0.55 + 0.45 * sin(t * 8 - x * 1.3)
+                        let amp = quiet + weight * (active - quiet)
+                        Capsule().fill(color).frame(width: 1.65, height: 3 + (11 - abs(3 - x) * 2) * amp)
                     }
                 }.frame(width: 22, height: 15)
             }
@@ -116,19 +144,23 @@ struct Signal: View {
     }
 }
 
-/// A short cyan rim records activity without replacing the current status text.
+/// One traveling glint per burst, including calls completed in a single read.
 struct ExecutionPulse<S: Shape>: View {
     let shape: S
     @EnvironmentObject private var flow: Flow
     var body: some View {
-        if let end = flow.feedback.pulseUntil, flow.motion {
-            TimelineView(.animation(minimumInterval: 1 / 45.0)) { _ in
-                let remaining = max(0, min(1, (end - CACurrentMediaTime()) / 0.25))
-                let intensity = min(1, remaining * 2)
+        if let start = flow.feedback.pulseStart, flow.motion {
+            TimelineView(.animation(minimumInterval: 1 / 60.0)) { _ in
+                let t = min(1, max(0, (CACurrentMediaTime() - start) / ExecutionFeedback.pulseDuration))
+                let x = 1.28 * t - 0.14
+                let sheen = LinearGradient(colors: [.clear, .sea, .white, .sea, .clear],
+                                           startPoint: UnitPoint(x: x - 0.25, y: 0.5),
+                                           endPoint: UnitPoint(x: x + 0.25, y: 0.5))
                 ZStack {
-                    shape.stroke(Color.sea, lineWidth: 4).opacity(intensity)
-                    shape.stroke(Color.sea, lineWidth: 10).blur(radius: 6).opacity(0.68 * intensity)
+                    shape.stroke(sheen, lineWidth: 3.2)
+                    shape.stroke(sheen, lineWidth: 6).blur(radius: 4).opacity(0.44)
                 }
+                .opacity(sin(t * .pi) * 0.9)
                 .clipShape(shape)
             }
             .allowsHitTesting(false)

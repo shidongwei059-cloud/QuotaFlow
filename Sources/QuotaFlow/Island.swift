@@ -133,7 +133,7 @@ private struct CompactView: View {
                     .opacity(movingOrb ? 0 : 1)
                 if !minimal {
                     let showStage = flow.prefs.mode == .live && (stage == .thinking || stage == .working)
-                        && flow.compactText != stage.rawValue
+                        && !flow.compactActionOnly
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 6) {
                             Text(flow.heading).fontWeight(.semibold)
@@ -146,6 +146,7 @@ private struct CompactView: View {
                     if showStage {
                         Text(stage.rawValue).font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(stage.color).fixedSize().layoutPriority(1)
+                            .help(flow.feedback.heldTitle ?? stage.rawValue)
                     }
                     if flow.compactWidth - flow.notch > 300 {
                         ParallelIndicator()
@@ -158,7 +159,19 @@ private struct CompactView: View {
                     Signal(stage: stage, motion: flow.motion)
                 }
                 if !minimal {
-                    ProgressLine(text: flow.compactText, color: stage.color)
+                    let text = flow.compactText
+                    if flow.compactActionOnly {
+                        // Keep the action in one slot throughout the first tool calls of a turn.
+                        ViewThatFits(in: .horizontal) {
+                            Text(text).fixedSize()
+                            Text(stage.rawValue).lineLimit(1)
+                        }
+                        .foregroundStyle(stage.color).layoutPriority(1)
+                    } else {
+                        ActivityTint(stage: stage) { tint in
+                            ProgressLine(text: text, color: tint)
+                        }
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)

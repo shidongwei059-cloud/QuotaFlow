@@ -79,4 +79,90 @@ final class ExecutionFeedbackTests: XCTestCase {
             XCTAssertEqual(copy.display(.thinking), .thinking)
         }
     }
+
+    func testConfirmedExitChangesTextImmediatelyAndReversesInFlightBlend() {
+        var f = ExecutionFeedback()
+        f.update(session(), stage: .thinking, at: 0)
+        f.update(session("a", 1, "命令"), stage: .working, at: 1)
+        let mid = f.blend.value(at: 1.04)
+        XCTAssertGreaterThan(mid, 0)
+        XCTAssertLessThan(mid, 1)
+        var back = session("a", 1)
+        back.confirmedReturn = true
+        f.update(back, stage: .thinking, at: 1.04)
+        XCTAssertEqual(f.display(.thinking), .thinking)
+        XCTAssertNil(f.heldTitle)
+        XCTAssertEqual(f.blend.value(at: 1.04), mid)
+        let reversing = f.blend.value(at: 1.09)
+        XCTAssertLessThan(reversing, mid)
+        f.update(session("a", 2, "命令"), stage: .working, at: 1.09)
+        XCTAssertEqual(f.blend.value(at: 1.09), reversing)
+        XCTAssertEqual(f.pulseStart, 1, "A rapid second call must not restart the glint")
+        XCTAssertEqual(f.blend.value(at: 1.24), 1)
+        f.update(back, stage: .thinking, at: 2)
+        XCTAssertNotNil(f.nextWake)
+        XCTAssertNil(f.heldTitle)
+        f.update(back, stage: .thinking, at: 2.25)
+        XCTAssertNil(f.nextWake)
+        XCTAssertEqual(f.blend.value(at: 2.25), 0)
+    }
+
+    func testFirstExecutionFrameAndReversalAtBothRefreshRates() throws {
+        for hz in [60.0, 120.0] {
+            let interval = 1 / hz
+            var feedback = ExecutionFeedback()
+            var thinking = session("a", 1)
+            thinking.confirmedReturn = true
+            feedback.update(session(), stage: .thinking, at: 0, frameInterval: interval)
+            feedback.update(session("a", 1, "命令"), stage: .working, at: 1, frameInterval: interval)
+            let first = feedback.blend.value(at: 1)
+            XCTAssertGreaterThan(first, 0.20)
+            XCTAssertLessThan(first, 0.50)
+            XCTAssertGreaterThan(feedback.blend.value(at: 1.02), 0.50)
+            XCTAssertLessThan(try XCTUnwrap(feedback.blend.end), 1.09)
+            let before = feedback.blend.value(at: 1.03)
+            feedback.update(thinking, stage: .thinking, at: 1.03, frameInterval: interval)
+            XCTAssertEqual(feedback.blend.value(at: 1.03), before)
+            let returning = feedback.blend.value(at: 1.06)
+            feedback.update(session("a", 2, "命令"), stage: .working, at: 1.06, frameInterval: interval)
+            XCTAssertEqual(feedback.blend.value(at: 1.06), returning)
+            XCTAssertGreaterThan(feedback.blend.value(at: 1.06 + interval), returning)
+        }
+    }
+
+    func testHandoffKeepsContinuousColorAndLaterEvidenceEndsGrace() {
+        var f = ExecutionFeedback()
+        f.update(session("a", 1, "命令"), stage: .working, at: 0)
+        f.update(session("a", 1), stage: .thinking, at: 1)
+        XCTAssertEqual(f.blend.value(at: 1.01), 1)
+        f.update(session("a", 1, "后台"), stage: .working, at: 1.02)
+        XCTAssertNil(f.blend.end)
+        XCTAssertNil(f.nextWake)
+        f.update(session("a", 1), stage: .thinking, at: 2)
+        var model = session("a", 1)
+        model.confirmedReturn = true
+        f.update(model, stage: .thinking, at: 2.01)
+        XCTAssertEqual(f.display(.thinking), .thinking)
+        XCTAssertNil(f.heldTitle)
+    }
+
+    func testSelectionReduceMotionAndWaitingNeverInheritBlend() {
+        var f = ExecutionFeedback()
+        f.update(session(), stage: .thinking, at: 0)
+        f.update(session("a", 1, "命令"), stage: .working, at: 1)
+        var reduced = f
+        reduced.update(session("a", 1, "命令"), stage: .working, at: 1.01, motion: false)
+        XCTAssertNil(reduced.nextWake)
+        XCTAssertEqual(reduced.blend.value(at: 1.01), 1)
+        var waiting = f
+        waiting.update(session(), stage: .waiting, at: 1.01)
+        XCTAssertNil(waiting.nextWake)
+        XCTAssertNil(waiting.pulseStart)
+        for stage in [Stage.working, .thinking] {
+            var copy = f
+            copy.update(session("b", 3), stage: stage, at: 1.02)
+            XCTAssertNil(copy.nextWake)
+            XCTAssertEqual(copy.blend.value(at: 1.02), stage == .working ? 1 : 0)
+        }
+    }
 }

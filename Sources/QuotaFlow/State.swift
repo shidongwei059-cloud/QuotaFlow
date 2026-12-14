@@ -114,21 +114,13 @@ final class Flow: ObservableObject {
     @Published var dashboard = DashboardSettings.load() {
         didSet {
             dashboard.save()
-            if !dashboard.next { handoff?.cancel(); handoff = nil }
+            if dashboard.next != oldValue.next { updateTasks() }
         }
     }
     @Published var priorities = Set<String>()
     @Published var statsSessionID: String?
     @Published var snapshot = Snapshot() {
         didSet {
-            let previous = board.focused
-            if !loading, !snapshot.indexing, !oldValue.indexing,
-               let previous, previous.phase.live,
-               let current = snapshot.sessions.first(where: { $0.id == previous.id }),
-               current.ended {
-                board.select(current.id, showDetails: board.expanded == current.id)
-                if dashboard.next { scheduleHandoff(current.id) }
-            }
             updateTasks()
             if let statsSessionID, !snapshot.indexing, !snapshot.sessions.contains(where: { $0.id == statsSessionID }) {
                 self.statsSessionID = nil
@@ -142,6 +134,7 @@ final class Flow: ObservableObject {
     @Published var page = Page.task
     @Published var detail = Detail.progress
     private static let selectionKey = "flow-selected-task-v1"
+    private static let reviewKey = "flow-reviewed-turn-v1"
     private static let filterKey = "flow-project-scope-v1"
     private static let sourceKey = "flow-source-v1"
     @Published private(set) var source = UserDefaults.standard.string(forKey: Flow.sourceKey).flatMap(AgentSource.init(rawValue:))
@@ -156,6 +149,7 @@ final class Flow: ObservableObject {
     @Published var rangeEnd = Date()
     @Published var notice: String?
     @Published var notch = 0.0
+    var frameInterval = 1.0 / 60
     @Published var topHeight = 37.0
     @Published var available = CGSize(width: 1200, height: 820)
     @Published var bodyHeight = 260.0
@@ -182,18 +176,6 @@ final class Flow: ObservableObject {
     private var again = false
     private var forceNextScan = false
     private var timer: Timer?
-    private var handoff: Task<Void, Never>?
-    private func scheduleHandoff(_ id: String) {
-        handoff?.cancel()
-        handoff = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(3)) } catch { return }
-            guard let self, self.dashboard.next, !self.snapshot.indexing,
-                  let next = self.board.successor(after: id, now: self.now, preferred: self.priorities) else { return }
-            self.board.select(next.id, showDetails: self.board.expanded == id)
-            self.saveChoice()
-        }
-    }
-
     private var noticeTask: Task<Void, Never>?
 
     private var ranked: [Session] = []
@@ -207,13 +189,13 @@ final class Flow: ObservableObject {
 
     private func updateFeedback() {
         var next = feedback
-        next.update(focus, stage: stage, at: CACurrentMediaTime())
+        next.update(focus, stage: stage, at: CACurrentMediaTime(), motion: motion, frameInterval: frameInterval)
         guard next != feedback else { return }
-        let reschedule = next.deadline != feedback.deadline
+        let reschedule = next.nextWake != feedback.nextWake
         feedback = next
         guard reschedule else { return }
         feedbackWake?.cancel()
-        guard let deadline = next.deadline else { return }
+        guard let deadline = next.nextWake else { return }
         feedbackWake = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .seconds(max(0, deadline - CACurrentMediaTime()))) }
             catch { return }
@@ -222,6 +204,10 @@ final class Flow: ObservableObject {
     }
 
     var displayStage: Stage { feedback.display(stage) }
+
+    func displayedStage(for session: Session) -> Stage {
+        session.id == board.selected ? displayStage : session.stage(now)
+    }
 
     private func updateTasks() {
         ranked = snapshot.ranked(now)
@@ -241,15 +227,17 @@ final class Flow: ObservableObject {
             // saved scope is available before showing any of its cards.
             let needsProject = saved.map { $0 != "*" } ?? (id != nil)
             if partial && needsProject && scope == nil { return }
-            board.filter(scope, restore: id)
+            board.filter(scope, restore: id, reviewedTurn: defaults.object(forKey: Self.reviewKey) as? Date)
             restoreChoice = false
         }
         if !partial && snapshot.issues.isEmpty, let key = board.project, !ranked.contains(where: { $0.projectID == key }) {
             board.filter(nil)
         }
-        board.refresh(ranked, now: now, indexing: partial || activeIssue != nil, source: source)
+        let switched = board.refresh(ranked, now: now, indexing: partial, source: source,
+                                     preserveMissing: activeIssue != nil, autoHandoff: dashboard.next,
+                                     preferred: priorities)
         projects = board.roots.projects(current: board.selected, now: now)
-        updateFeedback()
+        if switched { saveChoice() } else { updateFeedback() }
     }
     var focus: Session? { board.focused }
     var badgeSource: AgentSource { source ?? focus?.source ?? .codex }
@@ -265,7 +253,7 @@ final class Flow: ObservableObject {
         UserDefaults.standard.set(value?.rawValue, forKey: Self.sourceKey)
         restoreChoice = false
         let keep = focus.flatMap { value == nil || $0.source == value ? $0.id : nil }
-        board.filter(board.project, restore: keep)
+        board.filter(board.project, restore: keep, reviewedTurn: board.reviewedTurn)
         updateTasks()
         saveChoice()
         projectMenu = false
@@ -306,19 +294,28 @@ final class Flow: ObservableObject {
     }
     var compactText: String {
         if let notice { return notice }
-        if loading || (snapshot.indexing && focus == nil) { return "正在读取" }
+        if loading || (snapshot.indexing && stage == .idle) { return "正在读取" }
         if stage == .idle { return activeIssue == nil ? "待机" : "暂无记录" }
         guard prefs.mode == .live, let s = focus, stage.live, !prefs.privacy else { return displayStage.rawValue }
         return progressText(s)
     }
+    func showsSummary(_ s: Session) -> Bool {
+        !prefs.privacy && prefs.showSummary && !s.summary.isEmpty
+    }
+    var compactActionOnly: Bool {
+        guard notice == nil, prefs.mode == .live, let focus,
+              displayStage == .thinking || displayStage == .working else { return false }
+        return !showsSummary(focus)
+    }
     func progressText(_ s: Session) -> String {
-        if prefs.privacy { return s.stage(now).rawValue }
-        if s.stage(now) == .waiting { return "请在 " + s.source.short + " 中回复" }
+        let current = displayedStage(for: s)
+        if prefs.privacy { return current.rawValue }
+        if current == .waiting { return "请在 " + s.source.short + " 中回复" }
         if s.ended { return s.phase == .done ? "任务已完成" : s.phase.rawValue }
-        if s.id == board.selected, displayStage == .working, let title = feedback.heldTitle { return title }
-        if s.stage(now) == .working, let title = s.executionTitle { return title }
-        if prefs.showSummary, !s.summary.isEmpty { return singleLine(String(s.summary.prefix(120))) }
-        if s.stage(now) == .thinking { return Stage.thinking.rawValue }
+        // A tool changes the status slot, not the sentence being read.
+        if showsSummary(s) { return singleLine(String(s.summary.prefix(120))) }
+        if current == .working, let title = s.id == board.selected ? feedback.heldTitle : s.executionTitle { return title }
+        if current == .thinking { return Stage.thinking.rawValue }
         return s.action
     }
     var width: CGFloat { expanded ? expandedWidth : compactWidth }
@@ -328,7 +325,7 @@ final class Flow: ObservableObject {
         let requested: Double
         if prefs.smart {
             let left = Double(heading.count * 12) + (prefs.showElapsed && stage != .idle ? 75 : 12)
-            let right = Double(compactText.count * 12)
+            let right = Double((compactActionOnly ? 7 : compactText.count) * 12)
             let side = prefs.mode == .small ? 68 : max(left, right) + 58
             requested = (gap + side * 2).clamped(to: prefs.minimum...max(prefs.maximum, prefs.minimum))
         } else { requested = prefs.compact }
@@ -425,7 +422,7 @@ final class Flow: ObservableObject {
         }
         if let previous = focus, previous.phase == .waiting || previous.ended, let id = focus?.id,
            let phase = update.sessions.first(where: { $0.id == id })?.phase, phase != .waiting,
-           phase.live { noticeTask?.cancel(); notice = nil; handoff?.cancel() }
+           phase.live { noticeTask?.cancel(); notice = nil }
         if loading { loading = false }
         snapshot = update
         if detail == .log && (focus?.commands.isEmpty != false || prefs.privacy) { detail = .progress }
@@ -460,10 +457,9 @@ final class Flow: ObservableObject {
 
     private func saveChoice() {
         updateFeedback()
-        handoff?.cancel()
-        handoff = nil
         restoreChoice = false
         UserDefaults.standard.set(board.selected, forKey: Self.selectionKey)
+        UserDefaults.standard.set(board.reviewedTurn, forKey: Self.reviewKey)
         UserDefaults.standard.set(board.project.map(fingerprint) ?? "*", forKey: Self.filterKey)
         notice = nil
         detail = .progress

@@ -25,17 +25,33 @@ package final class SourceEvents: @unchecked Sendable {
                 guard fd >= 0 else { continue }
                 let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor:fd,
                     eventMask:[.write,.extend,.delete,.rename,.revoke],queue:self.queue)
+                let liveLog = url.pathExtension == "jsonl"
+                var previous: FileStamp?
+                var nextImmediate = DispatchTime(uptimeNanoseconds: 0)
                 source.setCancelHandler { Darwin.close(fd) }
                 source.setEventHandler { [weak self] in
                     guard let self, let active = self.sources[url] else { return }
                     if !active.data.intersection([.delete,.rename,.revoke]).isEmpty {
                         self.sources.removeValue(forKey:url)?.cancel()
+                    } else if liveLog {
+                        // One append can deliver both write and extend. Publish the leading edge
+                        // immediately, then batch only distinct writes in a continuous stream.
+                        let stamp = FileStamp(url)
+                        if let stamp, stamp == previous { return }
+                        previous = stamp
+                        let now = DispatchTime.now()
+                        let leading = now >= nextImmediate
+                        nextImmediate = now + .milliseconds(4)
+                        if leading && !self.changed.contains(url) {
+                            self.wake([url])
+                            return
+                        }
                     }
                     let schedule = self.changed.isEmpty
                     self.changed.insert(url)
-                    // Coalesce one frame of writes without postponing continuous streams.
                     if schedule {
-                        self.queue.asyncAfter(deadline:.now() + .milliseconds(12)) { [weak self] in
+                        let delay = liveLog ? 4 : 12
+                        self.queue.asyncAfter(deadline:.now() + .milliseconds(delay)) { [weak self] in
                             guard let self else { return }
                             let batch = self.changed
                             self.changed.removeAll()

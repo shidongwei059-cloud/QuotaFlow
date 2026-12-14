@@ -56,6 +56,7 @@ final class Panels {
     private var previousPill = false
     private var hoverStart: Date?
     private var refreshQueued = false
+    private var lastStage: Stage = .idle
     private var keys: Any?
     private var wheel: Any?
     private var wheelTime = -1.0
@@ -74,6 +75,17 @@ final class Panels {
             DispatchQueue.main.async {
                 self.refreshQueued = false
                 self.layout()
+                let stage = self.flow.displayStage
+                if self.lastStage == .thinking, stage == .working,
+                   !self.flow.expanded, self.presentation.progress == 0, self.island.isVisible {
+                    // Submit the label and the first tinted frame together. Leave ordinary
+                    // output, animation ticks and the expanded dashboard on AppKit's schedule.
+                    self.island.contentView?.needsLayout = true
+                    self.island.contentView?.layoutSubtreeIfNeeded()
+                    self.island.displayIfNeeded()
+                    CATransaction.flush()
+                }
+                self.lastStage = stage
             }
         }
         layout(reset: true)
@@ -113,6 +125,7 @@ final class Panels {
                 gap = Double(max(0, right.minX - left.maxX))
             }
             flow.notch = gap
+            flow.frameInterval = 1 / Double(max(60, screen.maximumFramesPerSecond))
             flow.topHeight = gap == 0 ? 37 : max(37, Double(top) + 5)
             flow.available = CGSize(width: screen.frame.width - 16, height: screen.visibleFrame.height - 75)
         }

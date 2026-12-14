@@ -76,7 +76,17 @@ final class ScrollingLabel: NSView {
     }
 
     func set(_ value: String, session: String, color: NSColor, rate: Double) {
-        guard self.session != session || value != text || ink != color || self.rate != rate else { return }
+        if self.session == session && value == text && self.rate == rate {
+            guard ink != color else { return }
+            // Recolor the existing runs without touching the scrolling layer's time or transform.
+            ink = color
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let run = attributedText
+            for line in [first, copyRun] { line.string = run }
+            CATransaction.commit()
+            return
+        }
         let keep = !text.isEmpty && value.hasPrefix(text)
         if !text.isEmpty && !keep && window != nil {
             let transition = CATransition()
@@ -93,11 +103,15 @@ final class ScrollingLabel: NSView {
         drawLine()
     }
 
+    private var attributedText: NSAttributedString {
+        NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: ink])
+    }
+
     private func drawLine() {
         let width = bounds.width
         guard width > 0 else { return }
         lastWidth = width
-        let run = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: ink])
+        let run = attributedText
         let size = run.size()
         let length = ceil(size.width) + 1
         let moving = length > width && rate > 0

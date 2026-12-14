@@ -73,6 +73,106 @@ final class SessionBoardTests: XCTestCase {
         }
     }
 
+    func testLateArrivalAfterEmptyHandoffDoesNotLeaveIslandIdle() {
+        var board = SessionBoard()
+        var a = session(1)
+        board.refresh([a], now: now, indexing: false, autoHandoff: true)
+        board.toggle(a.id)
+        a.phase = .done
+        a.updated = now
+        for seconds in [0, 3, 17, 31] {
+            XCTAssertFalse(board.refresh([a], now: now.addingTimeInterval(Double(seconds)),
+                                         indexing: false, autoHandoff: true))
+            XCTAssertEqual(board.selected, a.id)
+        }
+        var b = session(2, project: "Harbor")
+        b.phase = .thinking
+        b.updated = now.addingTimeInterval(32)
+        XCTAssertTrue(board.refresh([b, a], now: b.updated, indexing: false, autoHandoff: true))
+        XCTAssertEqual(board.selected, b.id)
+        XCTAssertEqual(board.expanded, b.id)
+        XCTAssertEqual(board.focused?.phase, .thinking)
+        XCTAssertFalse(board.refresh([session(3), b, a], now: b.updated, indexing: false, autoHandoff: true))
+        XCTAssertEqual(board.selected, b.id)
+    }
+
+    func testHandoffWaitsForResultAndCompleteIndexThenRespectsScopeAndPriority() {
+        var a = session(1)
+        let b = session(2), c = session(3)
+        var outside = session(4, project: "Harbor")
+        outside.phase = .waiting
+        var otherTool = session(5)
+        otherTool.source = .claude
+        otherTool.phase = .waiting
+        var board = SessionBoard()
+        board.filter(a.projectID)
+        board.refresh([a], now: now, indexing: false, source: .codex, autoHandoff: true)
+        a.phase = .done
+        a.updated = now
+        let tasks = [outside, otherTool, b, c, a]
+        XCTAssertFalse(board.refresh(tasks, now: now.addingTimeInterval(2.9), indexing: false,
+                                     source: .codex, autoHandoff: true))
+        XCTAssertEqual(board.selected, a.id)
+        XCTAssertFalse(board.refresh(tasks, now: now.addingTimeInterval(3), indexing: true,
+                                     source: .codex, autoHandoff: true))
+        XCTAssertEqual(board.selected, a.id)
+        XCTAssertTrue(board.refresh(tasks, now: now.addingTimeInterval(4), indexing: false,
+                                    source: .codex, autoHandoff: true, preferred: [c.id]))
+        XCTAssertEqual(board.selected, c.id)
+    }
+
+    func testRestoredCompletionAndExplicitReviewHaveDifferentHandoffRules() {
+        var a = session(1)
+        a.phase = .done
+        let b = session(2)
+        var board = SessionBoard()
+        let later = now.addingTimeInterval(40)
+        board.filter(nil, restore: a.id)
+        XCTAssertFalse(board.refresh([b], now: later, indexing: true, autoHandoff: true))
+        XCTAssertTrue(board.refresh([b, a], now: later, indexing: false, autoHandoff: true))
+        XCTAssertEqual(board.selected, b.id)
+        board.select(a.id)
+        XCTAssertFalse(board.refresh([b, a], now: later, indexing: false, autoHandoff: true))
+        var restored = SessionBoard()
+        restored.filter(nil, restore: a.id, reviewedTurn: board.reviewedTurn)
+        XCTAssertFalse(restored.refresh([b, a], now: later, indexing: false, autoHandoff: true))
+        XCTAssertEqual(restored.selected, a.id)
+        a.start = now.addingTimeInterval(5)
+        a.updated = now.addingTimeInterval(12)
+        XCTAssertTrue(restored.refresh([b, a], now: later, indexing: false, autoHandoff: true))
+        XCTAssertEqual(restored.selected, b.id)
+    }
+
+    func testDisabledHandoffAndResumedSelection() {
+        var board = SessionBoard()
+        var a = session(1)
+        let b = session(2)
+        board.refresh([a], now: now, indexing: false)
+        a.phase = .stopped
+        let later = now.addingTimeInterval(40)
+        XCTAssertFalse(board.refresh([b, a], now: later, indexing: false, autoHandoff: false))
+        XCTAssertEqual(board.selected, a.id)
+        a.phase = .working
+        XCTAssertFalse(board.refresh([b, a], now: later, indexing: false, autoHandoff: true))
+        XCTAssertEqual(board.selected, a.id)
+        a.phase = .failed
+        XCTAssertTrue(board.refresh([b, a], now: later, indexing: false, autoHandoff: true))
+        XCTAssertEqual(board.selected, b.id)
+    }
+
+    func testReadIssuePreservesMissingCardButDoesNotBlockKnownSuccessor() {
+        var board = SessionBoard()
+        var a = session(1)
+        let b = session(2)
+        a.phase = .done
+        let later = now.addingTimeInterval(40)
+        board.filter(nil, restore: a.id)
+        XCTAssertFalse(board.refresh([b], now: later, indexing: false, preserveMissing: true, autoHandoff: true))
+        XCTAssertEqual(board.selected, a.id)
+        XCTAssertTrue(board.refresh([b, a], now: later, indexing: false, preserveMissing: true, autoHandoff: true))
+        XCTAssertEqual(board.selected, b.id)
+    }
+
     func testRestoreAcrossPartialLoadAndDifferentProject() {
         let a = session(1), b = session(2), external = session(3, project: "Harbor")
         var board = SessionBoard()

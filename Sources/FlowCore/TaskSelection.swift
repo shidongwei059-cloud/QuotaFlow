@@ -1,6 +1,6 @@
 import Foundation
 
-/// Automatic selection stays on the same live task. The controller handles delayed completion handoff separately.
+/// Automatic selection stays on the same live task. SessionBoard handles completion handoff.
 package struct TaskSelection: Equatable {
     package private(set) var manual: String?
     package private(set) var current: String?
@@ -75,6 +75,8 @@ package struct SessionBoard {
     package private(set) var filtered: [Session] = []
     package private(set) var children: [String: [Session]] = [:]
     private var selection = TaskSelection()
+    // Only an explicit visit to a finished turn should pin it against future work.
+    package private(set) var reviewedTurn: Date?
     private var slots: [String] = []
     package var focused: Session? { filtered.first { $0.id == selected } }
     package var overview: [Session] {
@@ -86,10 +88,11 @@ package struct SessionBoard {
     }
     package init() {}
 
-    package mutating func filter(_ key: String?, restore id: String? = nil) {
+    package mutating func filter(_ key: String?, restore id: String? = nil, reviewedTurn: Date? = nil) {
         project = key
         selection.select(id)
         selected = id
+        self.reviewedTurn = id == nil ? nil : reviewedTurn
         expanded = nil
         slots.removeAll()
         order.removeAll()
@@ -100,7 +103,8 @@ package struct SessionBoard {
     }
 
     package mutating func select(_ id: String, showDetails: Bool = false) {
-        guard filtered.contains(where: { $0.id == id }) else { return }
+        guard let chosen = filtered.first(where: { $0.id == id }) else { return }
+        reviewedTurn = chosen.ended ? (chosen.start ?? chosen.updated) : nil
         expanded = showDetails ? id : nil
         selected = id
         selection.select(id)
@@ -110,7 +114,12 @@ package struct SessionBoard {
         }
     }
 
-    package mutating func refresh(_ ranked: [Session], now: Date, indexing: Bool, source: AgentSource? = nil) {
+    /// Returns true when the newly selected live task should be saved.
+    @discardableResult
+    package mutating func refresh(_ ranked: [Session], now: Date, indexing: Bool, source: AgentSource? = nil,
+                                  preserveMissing: Bool = false,
+                                  autoHandoff: Bool = false, preferred: Set<String> = []) -> Bool {
+        let previous = focused
         let byID = Dictionary(uniqueKeysWithValues: ranked.map { ($0.id, $0) })
         var parents = [Session]()
         var nested = [String: [Session]]()
@@ -134,9 +143,23 @@ package struct SessionBoard {
             (project == nil || $0.projectID == project) && (source == nil || $0.source == source)
         }
         let pool = Set(filtered.map(\.id))
-        if let expanded, !pool.contains(expanded), !indexing { self.expanded = nil }
-        selection.reconcile(filtered, now: now, indexing: indexing)
+        // A read issue can hide a card, but should not prevent handoff between
+        // two cards whose current states are both available.
+        let incomplete = indexing || preserveMissing
+        if let expanded, !pool.contains(expanded), !incomplete { self.expanded = nil }
+        // Hold the result even for an automatically selected task. Otherwise a
+        // ranking change can skip the result or bypass the disabled preference.
+        if let previous, previous.phase.live,
+           filtered.first(where: { $0.id == previous.id })?.ended == true {
+            selection.select(previous.id)
+        }
+        selection.reconcile(filtered, now: now, indexing: incomplete)
+        if selection.current != selected { reviewedTurn = nil }
         selected = selection.current
+        let current = focused
+        if let current, !current.ended || reviewedTurn != (current.start ?? current.updated) {
+            reviewedTurn = nil
+        }
         // Background completion stays in the same slot. Newly active sessions can
         // replace old finished cards, but never the chosen one.
         let active = filtered.filter { $0.stage(now).live || children[$0.id]?.contains(where: { $0.stage(now).live }) == true }
@@ -155,11 +178,19 @@ package struct SessionBoard {
         for id in activeIDs + filtered.map(\.id) where wanted.remove(id) != nil && !slots.contains(id) {
             slots.append(id)
         }
+
+        // Re-evaluate after indexing and on later arrivals, even if no successor
+        // existed when the three-second result display first expired.
+        guard autoHandoff, !indexing, reviewedTurn == nil, !activeIDs.isEmpty,
+              let current, current.ended, now.timeIntervalSince(current.updated) >= 3,
+              let next = successor(after: current.id, now: now, preferred: preferred) else { return false }
+        select(next.id, showDetails: expanded == current.id)
+        return true
     }
 }
 
 extension SessionBoard {
-    /// Called only after a live selection ends. Filter order is the stable tie breaker.
+    /// Filter order is the stable tie breaker.
     package func successor(after finished: String, now: Date, preferred: Set<String> = []) -> Session? {
         guard selected == finished, let focused, focused.ended else { return nil }
         let candidates = all.filter { $0.id != finished && $0.stage(now).live }

@@ -11,7 +11,7 @@ struct SessionCard: View {
     private let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
     private var selected: Bool { session.id == flow.board.selected }
     private var opened: Bool { session.id == flow.board.expanded }
-    private var stage: Stage { selected ? flow.displayStage : session.stage(flow.now) }
+    private var stage: Stage { flow.displayedStage(for: session) }
     private var tint: Color { stage.color }
     private var title: String { flow.title(for: session) }
     private var hidingOrb: Bool { selected && movingOrb }
@@ -24,7 +24,7 @@ struct SessionCard: View {
             } label: {
                 HStack(spacing: selected ? 17 : 13) {
                     StatusOrb(stage: stage, diameter: selected ? (flow.expandedWidth > 470 ? 72 : 58) : 34,
-                              visible: visible && !hidingOrb)
+                              visible: visible && !hidingOrb, selected: selected)
                         .opacity(hidingOrb ? 0 : 1)
                         .anchorPreference(key: SelectedOrbBounds.self, value: .bounds) { selected ? $0 : nil }
                     VStack(alignment: .leading, spacing: selected ? 7 : 5) {
@@ -41,7 +41,10 @@ struct SessionCard: View {
                                     if stage == .working || stage == .thinking {
                                         Signal(stage: stage, motion: flow.motion && visible)
                                     }
-                                    ProgressLine(text: flow.progressText(session), color: tint)
+                                    let text = flow.progressText(session)
+                                    ActivityTint(stage: stage) { color in
+                                        ProgressLine(text: text, color: color)
+                                    }
                                 }
                                 .frame(maxWidth: .infinity, minHeight: 18, alignment: .leading)
                                 .transition(.opacity.combined(with: .offset(x: 12)))
@@ -85,7 +88,6 @@ struct SessionCard: View {
         .buttonStyle(.plain)
         .frame(height: selected ? (flow.prefs.privacy ? 110 : 158) + (session.turn.occupancy != nil && flow.prefs.showTokens ? 20 : 0) : 87)
         .background { backdrop }
-        .animation(flow.motion ? .easeOut(duration: 0.09) : nil, value: stage)
         .contextMenu {
             if flow.prefs.showTokens && !flow.prefs.privacy {
                 Button("复制完整用量") {
@@ -118,7 +120,9 @@ struct SessionCard: View {
             }
             if flow.priorities.contains(session.id) { Image(systemName:"star.fill").foregroundStyle(.yellow) }
             Circle().fill(tint).frame(width: 5, height: 5).padding(.leading, 2)
-            Text(stage.rawValue).foregroundStyle(tint).fixedSize()
+            let showAction = selected && flow.showsSummary(session)
+            Text(showAction ? flow.feedback.heldTitle ?? stage.rawValue : stage.rawValue)
+                .foregroundStyle(tint).fixedSize()
             Spacer(minLength: 0)
             if flow.prefs.showChildren, let children = flow.board.children[session.id], !children.isEmpty {
                 Label("\(children.count)", systemImage: "rectangle.stack").opacity(0.84)
@@ -165,19 +169,21 @@ struct SessionCard: View {
             shape.fill(Color.plate.opacity(over ? 0.15 : (flow.appearance == .glass ? 0.24 : 0.41)))
             shape.stroke(Color.ink.opacity(over ? 0.26 : 0.14), lineWidth: 0.8)
             if selected {
-                shape.fill(LinearGradient(colors: [tint.opacity(0.13), tint.opacity(0.035), .ink.opacity(0.045)],
-                                          startPoint: .leading, endPoint: .trailing))
-                    .overlay {
-                        shape.stroke(LinearGradient(colors: [tint.opacity(0.95), .ink.opacity(0.34), tint.opacity(0.42)],
-                                                    startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1)
-                    }
-                    .overlay(alignment: .topLeading) {
-                        Capsule().fill(LinearGradient(colors: [.clear, tint, .white.opacity(0.82), .clear],
-                                                      startPoint: .leading, endPoint: .trailing))
-                            .frame(width: 120, height: 1).padding(.leading, 25)
-                    }
-                    .overlay { ExecutionPulse(shape: shape) }
-                    .matchedGeometryEffect(id: "highlight", in: highlight)
+                ActivityTint(stage: stage) { color in
+                    shape.fill(LinearGradient(colors: [color.opacity(0.13), color.opacity(0.035), .ink.opacity(0.045)],
+                                              startPoint: .leading, endPoint: .trailing))
+                        .overlay {
+                            shape.stroke(LinearGradient(colors: [color.opacity(0.95), .ink.opacity(0.34), color.opacity(0.42)],
+                                                        startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1)
+                        }
+                        .overlay(alignment: .topLeading) {
+                            Capsule().fill(LinearGradient(colors: [.clear, color, .white.opacity(0.82), .clear],
+                                                          startPoint: .leading, endPoint: .trailing))
+                                .frame(width: 120, height: 1).padding(.leading, 25)
+                        }
+                }
+                .overlay { ExecutionPulse(shape: shape) }
+                .matchedGeometryEffect(id: "highlight", in: highlight)
             }
         }
         .allowsHitTesting(false)

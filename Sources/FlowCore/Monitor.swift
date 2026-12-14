@@ -178,7 +178,8 @@ private final class Cursor {
     init(_ showOutput: Bool) { rollout = Rollout(showOutput: showOutput) }
 
     func read(_ url: URL, showOutput: Bool) throws -> Bool {
-        try file.read(url, reset: { rollout = Rollout(showOutput: showOutput) }, accept: { rollout.accept($0) })
+        try file.read(url, reset: { rollout = Rollout(showOutput: showOutput) },
+                      oversized: { self.rollout.acceptResultHeader($0) }, accept: { rollout.accept($0) })
     }
 }
 
@@ -189,7 +190,8 @@ final class LineReader {
     private var pending = Data()
     private var skipping = false
     @discardableResult
-    func read(_ url: URL, reset: () -> Void, accept: (UnsafeRawBufferPointer) -> Void) throws -> Bool {
+    func read(_ url: URL, reset: () -> Void, oversized: ((Data) -> Void)? = nil,
+              accept: (UnsafeRawBufferPointer) -> Void) throws -> Bool {
         var info = stat()
         guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw CocoaError(.fileReadUnknown) }
         let size = info.st_size
@@ -223,7 +225,11 @@ final class LineReader {
                         let nl = memchr(start, 10, end - start)
                         let stop = nl.map(UnsafeRawPointer.init) ?? end
                         let bytes = UnsafeRawBufferPointer(start: start, count: stop - start)
-                        if pending.count + bytes.count > 2_097_152 { skipping = true }
+                        if !skipping && pending.count + bytes.count > 2_097_152 {
+                            // Blocks are at most 1 MiB, so the line header is already in pending.
+                            pending = oversized == nil ? Data() : Data(pending.prefix(1024))
+                            skipping = true
+                        }
                         if !skipping {
                             if pending.isEmpty && nl != nil {
                                 accept(bytes)
@@ -233,6 +239,7 @@ final class LineReader {
                             }
                         }
                         if nl != nil {
+                            if skipping { oversized?(pending) }
                             if !pending.isEmpty { pending.removeAll(keepingCapacity: false) }
                             skipping = false
                         }

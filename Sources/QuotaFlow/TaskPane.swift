@@ -37,8 +37,8 @@ struct TaskPane: View {
 
     private var footer: some View {
         let all = flow.board.filtered
-        let running = all.filter { $0.stage(flow.now) == .working }.count
-        let thinking = all.filter { $0.stage(flow.now) == .thinking }.count
+        let running = all.filter { flow.displayedStage(for: $0) == .working }.count
+        let thinking = all.filter { flow.displayedStage(for: $0) == .thinking }.count
         let waiting = all.filter { $0.stage(flow.now) == .waiting }.count
         let done = all.filter { $0.phase == .done }.count
         return HStack(spacing: 8) {

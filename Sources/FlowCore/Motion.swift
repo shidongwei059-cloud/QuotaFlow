@@ -47,21 +47,59 @@ package struct LyricClock {
     }
 }
 
+/// One continuous execution weight for the selected island, even across layout changes.
+/// The label switches immediately. A reversal samples the in-flight color and geometry.
+package struct ActivityBlend: Equatable {
+    private var origin = 0.0
+    private var target = 0.0
+    private var start = 0.0
+    package private(set) var end: TimeInterval?
+
+    package func value(at time: TimeInterval) -> Double {
+        guard let end, time < end else { return target }
+        let u = max(0, (time - start) / (end - start))
+        let remaining = (1 - u) * (1 - u)
+        // Make the execution color legible within the first few frames. Keep the
+        // gentler return to thinking, including a reversal during a short command.
+        let fraction = target > origin ? 1 - remaining * (1 - u) : 1 - remaining
+        return origin + (target - origin) * fraction
+    }
+
+    mutating func update(working: Bool, animated: Bool, at time: TimeInterval, frameInterval: TimeInterval) {
+        let next = working ? 1.0 : 0.0
+        if !animated || time >= (end ?? .infinity) { end = nil }
+        guard target != next else { return }
+        origin = value(at: time)
+        target = next
+        // The first frame will be presented at the next refresh. Sample that instant
+        // on a fresh attack only. An in-flight reversal must retain its exact color.
+        start = time - (working && end == nil ? frameInterval : 0)
+        // Fast attack, gentler release. Tiny bursts only travel part of the way.
+        let duration = (working ? 0.09 : 0.17) * sqrt(abs(target - origin))
+        end = animated && duration > 0 ? start + duration : nil
+    }
+}
+
 /// Presentation only. The log reducer, usage counters and task selection never wait for these deadlines.
 package struct ExecutionFeedback: Equatable {
+    package static let pulseDuration: TimeInterval = 0.25
     private var sessionID: String?
     private var turn: Date?
     private var tools = 0
     private var executing = false
     private var bridgeUntil: TimeInterval?
     package private(set) var pulseUntil: TimeInterval?
+    package private(set) var pulseStart: TimeInterval?
     package private(set) var heldTitle: String?
+    package private(set) var blend = ActivityBlend()
 
     package init() {}
 
     package var deadline: TimeInterval? { bridgeUntil ?? pulseUntil }
+    package var nextWake: TimeInterval? { [deadline, blend.end].compactMap { $0 }.min() }
 
-    package mutating func update(_ session: Session?, stage: Stage, at time: TimeInterval) {
+    package mutating func update(_ session: Session?, stage: Stage, at time: TimeInterval,
+                                 motion: Bool = true, frameInterval: TimeInterval = 0) {
         guard let session, stage == .working || stage == .thinking else {
             self = Self()
             return
@@ -74,19 +112,23 @@ package struct ExecutionFeedback: Equatable {
             sessionID = session.id
             turn = session.start
         }
-        if let end = pulseUntil, time >= end { pulseUntil = nil }
-        if let end = bridgeUntil, time >= end {
+        if let end = pulseUntil, time >= end || !motion {
+            pulseUntil = nil
+            pulseStart = nil
+        }
+        if let end = bridgeUntil, time >= end || session.confirmedReturn {
             bridgeUntil = nil
             heldTitle = nil
         }
         // A call and its result can arrive in a single file notification.
-        if sameTurn && (count > tools || (running && !executing && bridgeUntil == nil)) {
-            pulseUntil = time + 0.25
+        if motion && sameTurn && (count > tools || (running && !executing && bridgeUntil == nil)) {
+            if pulseStart == nil { pulseStart = time }
+            pulseUntil = time + Self.pulseDuration
         }
         if running {
             bridgeUntil = nil
             heldTitle = session.executionTitle
-        } else if executing && stage == .thinking && session.source == .codex {
+        } else if executing && stage == .thinking && session.source == .codex && !session.confirmedReturn {
             // The desktop client writes background ownership just after the foreground result.
             bridgeUntil = time + 0.05
         } else if bridgeUntil == nil || stage != .thinking {
@@ -95,6 +137,8 @@ package struct ExecutionFeedback: Equatable {
         }
         tools = count
         executing = running
+        blend.update(working: display(stage) == .working, animated: sameTurn && motion,
+                     at: time, frameInterval: frameInterval)
     }
 
     package func display(_ stage: Stage) -> Stage {
