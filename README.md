@@ -1,5 +1,7 @@
 # 余量 · QuotaFlow
 
+[Windows x64 预览版的构建、使用与功能范围](Windows/README.md)
+
 macOS 26 及以上的本地 AI 编程浮岛，支持 Codex、Claude Code、Antigravity 和 DeepSeek DSH。用 SwiftUI、AppKit 和系统 Liquid Glass 构建，不依赖第三方包。运行后位于屏幕上沿和菜单栏，Dock 中没有常驻图标。
 
 0.9.0 本机实屏，使用独立示例数据。[471 点宽任务卡](docs/rates-cards.png) · [201 点胶囊](docs/rates-badge.png) · [宽胶囊](docs/rates-wide.png) · [缓存分析](docs/rates-cache.png) · [额度预测](docs/rates-quota.png)
